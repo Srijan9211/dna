@@ -1,11 +1,7 @@
 import { useState, useEffect } from 'react';
 import { useQueryClient } from '@tanstack/react-query';
 import { Playlist, Project, Version } from '@dna/core';
-import {
-  Layout,
-  ContentArea,
-  ProjectSelector,
-} from './components';
+import { Layout, ContentArea, ProjectSelector } from './components';
 import { useAuth } from './contexts';
 import { useGetVersionsForPlaylist } from './api';
 import {
@@ -15,7 +11,7 @@ import {
 
 function App() {
   const queryClient = useQueryClient();
-  const { signOut } = useAuth();
+  const { signOut, isAuthenticated } = useAuth();
   const [selectedProject, setSelectedProject] = useState<Project | null>(null);
   const [selectedPlaylist, setSelectedPlaylist] = useState<Playlist | null>(
     null
@@ -54,6 +50,16 @@ function App() {
       setSelectedVersion(updatedVersion);
     }
   }, [versions, selectedVersion, playlistMetadata]);
+
+  // Back to the landing page when the session ends, e.g. an expired token.
+  useEffect(() => {
+    if (isAuthenticated) return;
+    queryClient.clear();
+    setSelectedProject(null);
+    setSelectedPlaylist(null);
+    setUserEmail(null);
+    setSelectedVersion(null);
+  }, [isAuthenticated, queryClient]);
 
   const handleRefresh = async () => {
     await queryClient.invalidateQueries({ queryKey: ['allDraftNotes'] });

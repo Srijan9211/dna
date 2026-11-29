@@ -7,7 +7,7 @@ import shutil
 import uuid
 from functools import lru_cache
 from pathlib import Path
-from typing import Annotated, Optional, cast
+from typing import Annotated, Iterator, Optional, cast
 
 from auth_helpers import (
     CurrentUserDep,
@@ -16,6 +16,7 @@ from auth_helpers import (
     get_auth_provider_cached,
 )
 from auth_helpers import router as auth_router
+from auth_helpers import with_auth
 from fastapi import (
     Depends,
     FastAPI,
@@ -94,6 +95,7 @@ from dna.note_prompt_config import get_default_note_prompt
 from dna.openapi_schema import error_responses, install_openapi_extras
 from dna.prodtrack_providers.prodtrack_provider_base import (
     ProdtrackProviderBase,
+    UserScopedProviderPool,
     get_prodtrack_provider,
 )
 from dna.qc.qc_runner import run_qc_checks_for_draft
@@ -331,7 +333,47 @@ def get_llm_provider_cached() -> LLMProviderBase:
     return get_llm_provider()
 
 
+@lru_cache
+def get_user_provider_pool() -> UserScopedProviderPool:
+    """Pool of providers acting as individual users."""
+    return UserScopedProviderPool(
+        lambda login: get_prodtrack_provider(sudo_login=login)
+    )
+
+
+def get_request_prodtrack_provider(
+    current_user: CurrentUserDep,
+    script_provider: Annotated[
+        ProdtrackProviderBase, Depends(get_prodtrack_provider_cached)
+    ],
+) -> Iterator[ProdtrackProviderBase]:
+    """Provider for this request, acting as the signed-in user.
+
+    With ShotGrid sign-in, requests use ``sudo_as_login`` with the login from
+    the validated token. Other auth providers keep the script account.
+    """
+    if not (
+        os.getenv("AUTH_PROVIDER", "none").lower() == "shotgrid"
+        and os.getenv("PRODTRACK_PROVIDER", "shotgrid") == "shotgrid"
+    ):
+        yield script_provider
+        return
+    if not current_user.login:
+        raise HTTPException(
+            status_code=401,
+            detail="No ShotGrid login for this session. Please sign in again.",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
+    with get_user_provider_pool().acquire(current_user.login) as provider:
+        yield provider
+
+
 ProdtrackProviderDep = Annotated[
+    ProdtrackProviderBase, Depends(get_request_prodtrack_provider)
+]
+
+# Public, non-user data only (the site's version status list).
+ScriptProdtrackProviderDep = Annotated[
     ProdtrackProviderBase, Depends(get_prodtrack_provider_cached)
 ]
 
@@ -468,6 +510,7 @@ ATTACHMENT_STORE_DIR.mkdir(parents=True, exist_ok=True)
         }
     },
 )
+@with_auth
 async def upload_attachment(
     _: CurrentUserDep,
     file: UploadFile = File(...),
@@ -490,6 +533,7 @@ async def upload_attachment(
     response_class=FileResponse,
     responses=error_responses(404),
 )
+@with_auth
 async def get_attachment(attachment_id: str, _: CurrentUserDep) -> FileResponse:
     """Return the image file for a staged attachment by ID."""
     attachment_dir = ATTACHMENT_STORE_DIR / attachment_id
@@ -520,6 +564,7 @@ async def get_attachment(attachment_id: str, _: CurrentUserDep) -> FileResponse:
         **error_responses(404),
     },
 )
+@with_auth
 async def delete_attachment(attachment_id: str, _: CurrentUserDep) -> dict:
     """Delete a staged attachment by ID."""
     attachment_dir = ATTACHMENT_STORE_DIR / attachment_id
@@ -626,6 +671,7 @@ def _require_entity_type(entity_type: str) -> str:
     response_model=Version,
     responses=error_responses(404),
 )
+@with_auth
 async def get_version(
     version_id: str,
     provider: ProdtrackProviderDep,
@@ -654,6 +700,7 @@ async def get_version(
     response_model=Playlist,
     responses=error_responses(404),
 )
+@with_auth
 async def get_playlist(
     playlist_id: str,
     provider: ProdtrackProviderDep,
@@ -682,6 +729,7 @@ async def get_playlist(
     response_model=Shot,
     responses=error_responses(404),
 )
+@with_auth
 async def get_shot(
     shot_id: str,
     provider: ProdtrackProviderDep,
@@ -710,6 +758,7 @@ async def get_shot(
     response_model=Asset,
     responses=error_responses(404),
 )
+@with_auth
 async def get_asset(
     asset_id: str,
     provider: ProdtrackProviderDep,
@@ -738,6 +787,7 @@ async def get_asset(
     response_model=Task,
     responses=error_responses(404),
 )
+@with_auth
 async def get_task(
     task_id: str,
     provider: ProdtrackProviderDep,
@@ -766,6 +816,7 @@ async def get_task(
     response_model=Note,
     responses=error_responses(404),
 )
+@with_auth
 async def get_note(
     note_id: str,
     provider: ProdtrackProviderDep,
@@ -799,6 +850,7 @@ async def get_note(
     ),
     response_model=list[SchemaField],
 )
+@with_auth
 async def get_entity_schema(
     entity_type: str,
     provider: ProdtrackProviderDep,
@@ -838,6 +890,7 @@ async def get_entity_schema(
     ),
     response_model=EntityBase,
 )
+@with_auth
 async def update_entity(
     entity_type: str,
     entity_id: str,
@@ -928,6 +981,7 @@ def _create_stub_entity(entity_type: str, entity_id: str) -> EntityBase:
     status_code=201,
     responses=error_responses(400),
 )
+@with_auth
 async def create_note(
     request: CreateNoteRequest, provider: ProdtrackProviderDep, _: CurrentUserDep
 ) -> Note:
@@ -970,6 +1024,7 @@ async def create_note(
     response_model=list[EntityBase],
     responses=error_responses(400),
 )
+@with_auth
 async def find_entities(
     request: FindRequest, provider: ProdtrackProviderDep, _: CurrentUserDep
 ) -> list[EntityBase]:
@@ -1000,6 +1055,7 @@ async def find_entities(
     response_model=dict[str, list[SearchResult]],
     responses=error_responses(400),
 )
+@with_auth
 async def search_entities(
     request: SearchRequest, provider: ProdtrackProviderDep, _: CurrentUserDep
 ) -> dict[str, list[SearchResult]]:
@@ -1034,7 +1090,7 @@ async def search_entities(
     responses=error_responses(400),
 )
 async def get_version_statuses(
-    provider: ProdtrackProviderDep,
+    provider: ScriptProdtrackProviderDep,
     project_id: Optional[str] = None,
 ) -> list[StatusOption]:
     """Get valid status options for versions."""
@@ -1053,6 +1109,7 @@ async def get_version_statuses(
     response_model=UpdateVersionStatusResponse,
     responses=error_responses(400, 502),
 )
+@with_auth
 async def update_version_status(
     version_id: str,
     request: UpdateVersionStatusRequest,
@@ -1087,6 +1144,7 @@ async def update_version_status(
     response_model=User,
     responses=error_responses(404),
 )
+@with_auth
 async def get_user_by_email(
     user_email: str, provider: ProdtrackProviderDep, _: CurrentUserDep
 ) -> User:
@@ -1114,6 +1172,7 @@ async def get_user_by_email(
     response_model=list[Project],
     responses=error_responses(404),
 )
+@with_auth
 async def get_projects_for_user(
     user_email: str, provider: ProdtrackProviderDep, _: CurrentUserDep
 ) -> list[Project]:
@@ -1132,6 +1191,7 @@ async def get_projects_for_user(
     response_model=list[Playlist],
     responses=error_responses(404),
 )
+@with_auth
 async def get_playlists_for_project(
     project_id: str, provider: ProdtrackProviderDep, _: CurrentUserDep
 ) -> list[Playlist]:
@@ -1150,6 +1210,7 @@ async def get_playlists_for_project(
     response_model=Playlist,
     responses=error_responses(400, 404),
 )
+@with_auth
 async def create_playlist(
     project_id: str,
     request: CreatePlaylistRequest,
@@ -1176,6 +1237,7 @@ async def create_playlist(
     ),
     response_model=ProjectGlossary,
 )
+@with_auth
 async def get_project_glossary(
     project_id: str,
     provider: StorageProviderDep,
@@ -1204,6 +1266,7 @@ async def get_project_glossary(
     description="Save the production-specific glossary for a project.",
     response_model=ProjectGlossary,
 )
+@with_auth
 async def upsert_project_glossary(
     project_id: str,
     data: ProjectGlossaryUpdate,
@@ -1222,6 +1285,7 @@ async def upsert_project_glossary(
     response_model=list[Version],
     responses=error_responses(404),
 )
+@with_auth
 async def get_versions_for_playlist(
     playlist_id: str, provider: ProdtrackProviderDep, _: CurrentUserDep
 ) -> list[Version]:
@@ -1240,6 +1304,7 @@ async def get_versions_for_playlist(
     response_model=Version,
     responses=error_responses(404),
 )
+@with_auth
 async def add_version_to_playlist(
     playlist_id: str,
     request: AddVersionToPlaylistRequest,
@@ -1275,6 +1340,7 @@ async def add_version_to_playlist(
     ),
     response_model=PublishNotesResponse,
 )
+@with_auth
 async def publish_notes(
     playlist_id: str,
     request: PublishNotesRequest,
@@ -1491,6 +1557,7 @@ def _transcript_publish_enabled() -> bool:
     response_model=PublishTranscriptResponse,
     responses=error_responses(404, 422, 500, 501, 502),
 )
+@with_auth
 async def publish_transcript(
     playlist_id: str,
     request: PublishTranscriptRequest,
@@ -1657,6 +1724,7 @@ async def publish_transcript(
     ),
     response_model=list[PublishedTranscriptSummary],
 )
+@with_auth
 async def get_published_transcripts(
     playlist_id: str,
     storage: StorageProviderDep,
@@ -1766,6 +1834,7 @@ async def _sync_published_notes(
     ),
     response_model=list[DraftNote],
 )
+@with_auth
 async def get_playlist_draft_notes(
     playlist_id: str,
     provider: StorageProviderDep,
@@ -1785,6 +1854,7 @@ async def get_playlist_draft_notes(
     description="Retrieve all users' draft notes for the specified playlist/version.",
     response_model=list[DraftNote],
 )
+@with_auth
 async def get_all_draft_notes(
     playlist_id: str,
     version_id: str,
@@ -1802,6 +1872,7 @@ async def get_all_draft_notes(
     description="Retrieve a specific user's draft note for the playlist/version.",
     response_model=Optional[DraftNote],
 )
+@with_auth
 async def get_draft_note(
     playlist_id: str,
     version_id: str,
@@ -1824,6 +1895,7 @@ async def get_draft_note(
     ),
     response_model=DraftNote,
 )
+@with_auth
 async def upsert_draft_note(
     playlist_id: str,
     version_id: str,
@@ -1845,6 +1917,7 @@ async def upsert_draft_note(
     response_model=bool,
     responses=error_responses(404),
 )
+@with_auth
 async def delete_draft_note(
     playlist_id: str,
     version_id: str,
@@ -1871,6 +1944,7 @@ async def delete_draft_note(
     description="Retrieve metadata for a playlist including in-review version and meeting ID.",
     response_model=Optional[PlaylistMetadata],
 )
+@with_auth
 async def get_playlist_metadata(
     playlist_id: str,
     provider: StorageProviderDep,
@@ -1896,6 +1970,7 @@ async def get_playlist_metadata(
     response_model=PlaylistMetadata,
     responses=error_responses(400, 404, 409),
 )
+@with_auth
 async def upsert_playlist_metadata(
     playlist_id: str,
     data: PlaylistMetadataUpdate,
@@ -1953,6 +2028,7 @@ async def upsert_playlist_metadata(
     response_model=bool,
     responses=error_responses(404),
 )
+@with_auth
 async def delete_playlist_metadata(
     playlist_id: str,
     provider: StorageProviderDep,
@@ -2023,6 +2099,7 @@ def _empty_user_settings_response(user_email: str) -> UserSettingsResponse:
     response_model=UserSettingsResponse,
     responses=error_responses(403),
 )
+@with_auth
 async def get_user_settings(
     user_email: str,
     provider: StorageProviderDep,
@@ -2043,6 +2120,7 @@ async def get_user_settings(
     response_model=UserSettingsResponse,
     responses=error_responses(403),
 )
+@with_auth
 async def upsert_user_settings(
     user_email: str,
     data: UserSettingsUpdate,
@@ -2062,6 +2140,7 @@ async def upsert_user_settings(
     response_model=bool,
     responses=error_responses(403, 404),
 )
+@with_auth
 async def delete_user_settings(
     user_email: str,
     provider: StorageProviderDep,
@@ -2081,6 +2160,7 @@ async def delete_user_settings(
     response_model=list[NoteQCCheck],
     responses=error_responses(403),
 )
+@with_auth
 async def list_qc_checks(
     user_email: str,
     storage_provider: StorageProviderDep,
@@ -2098,6 +2178,7 @@ async def list_qc_checks(
     status_code=201,
     responses=error_responses(403),
 )
+@with_auth
 async def create_qc_check(
     user_email: str,
     data: NoteQCCheckCreate,
@@ -2115,6 +2196,7 @@ async def create_qc_check(
     response_model=NoteQCCheck,
     responses=error_responses(403, 404),
 )
+@with_auth
 async def update_qc_check(
     user_email: str,
     check_id: str,
@@ -2136,6 +2218,7 @@ async def update_qc_check(
     status_code=204,
     responses=error_responses(403, 404),
 )
+@with_auth
 async def delete_qc_check(
     user_email: str,
     check_id: str,
@@ -2160,6 +2243,7 @@ async def delete_qc_check(
     ),
     response_model=RunQCChecksResponse,
 )
+@with_auth
 async def run_qc_checks(
     playlist_id: str,
     version_id: str,
@@ -2216,6 +2300,7 @@ async def run_qc_checks(
     status_code=201,
     responses=error_responses(400),
 )
+@with_auth
 async def dispatch_bot(
     request: DispatchBotRequest,
     transcription_provider: TranscriptionProviderDep,
@@ -2277,6 +2362,7 @@ async def dispatch_bot(
     response_model=bool,
     responses=error_responses(400),
 )
+@with_auth
 async def stop_bot(
     platform: Platform,
     meeting_id: str,
@@ -2308,6 +2394,7 @@ async def stop_bot(
     response_model=BotStatus,
     responses=error_responses(400),
 )
+@with_auth
 async def get_bot_status(
     platform: Platform,
     meeting_id: str,
@@ -2329,6 +2416,7 @@ async def get_bot_status(
     response_model=Transcript,
     responses=error_responses(400),
 )
+@with_auth
 async def get_transcript(
     platform: Platform,
     meeting_id: str,
@@ -2350,6 +2438,7 @@ async def get_transcript(
     response_model=list[StoredSegment],
     responses=error_responses(400),
 )
+@with_auth
 async def get_segments_for_version(
     playlist_id: str,
     version_id: str,
@@ -2374,6 +2463,7 @@ async def get_segments_for_version(
     response_model=TranscriptionLanguagesResponse,
     responses=error_responses(400),
 )
+@with_auth
 async def get_transcription_languages(
     transcription_provider: TranscriptionProviderDep,
     _: CurrentUserDep,
@@ -2533,6 +2623,7 @@ async def extension_transcription_ingest(websocket: WebSocket):
         }
     },
 )
+@with_auth
 async def get_available_models(
     llm_provider: LLMProviderDep,
     _: CurrentUserDep,
@@ -2578,6 +2669,7 @@ def _build_full_prompt(
     response_model=GenerateNoteResponse,
     responses=error_responses(400),
 )
+@with_auth
 async def generate_note(
     request: GenerateNoteRequest,
     storage_provider: StorageProviderDep,

@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import functools
+import inspect
 import os
 from functools import lru_cache
-from typing import Annotated, Optional
+from typing import Annotated, Any, Callable, Optional, TypeVar
 
 from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
@@ -132,6 +134,54 @@ async def require_self_user(
 SelfUserDep = Annotated[AuthPrincipal, Depends(require_self_user)]
 
 
+_Endpoint = TypeVar("_Endpoint", bound=Callable[..., Any])
+_WITH_AUTH_PARAM = "_dna_with_auth_principal"
+
+
+def with_auth(endpoint: _Endpoint) -> _Endpoint:
+    """Require a valid token and matching identity for an endpoint.
+
+    Goes directly above the endpoint, below the route decorator. It adds
+    :func:`get_current_user` to the endpoint's signature, so FastAPI runs it
+    on every call and documents the bearer requirement in OpenAPI.
+    """
+    # Resolve string annotations here, against the endpoint's own module.
+    signature = inspect.signature(endpoint, eval_str=True)
+    auth_param = inspect.Parameter(
+        _WITH_AUTH_PARAM,
+        inspect.Parameter.KEYWORD_ONLY,
+        annotation=CurrentUserDep,
+    )
+
+    if inspect.iscoroutinefunction(endpoint):
+
+        @functools.wraps(endpoint)
+        async def async_wrapper(*args: Any, **kwargs: Any) -> Any:
+            kwargs.pop(_WITH_AUTH_PARAM, None)
+            return await endpoint(*args, **kwargs)
+
+        wrapper: Any = async_wrapper
+    else:
+
+        @functools.wraps(endpoint)
+        def sync_wrapper(*args: Any, **kwargs: Any) -> Any:
+            kwargs.pop(_WITH_AUTH_PARAM, None)
+            return endpoint(*args, **kwargs)
+
+        wrapper = sync_wrapper
+
+    wrapper.__signature__ = signature.replace(
+        parameters=[*signature.parameters.values(), auth_param]
+    )
+    wrapper.__dna_with_auth__ = True
+    return wrapper
+
+
+def is_auth_protected(endpoint: Callable[..., Any]) -> bool:
+    """Whether ``endpoint`` was wrapped with :func:`with_auth`."""
+    return bool(getattr(endpoint, "__dna_with_auth__", False))
+
+
 def authenticate_ws_token(token: Optional[str]) -> Optional[str]:
     """Validate a token for a WebSocket connection and return the user email.
 
@@ -223,6 +273,7 @@ async def auth_refresh(
     response_model=AuthPrincipalResponse,
     responses=error_responses(401, 403, 503),
 )
+@with_auth
 async def auth_me(current_user: CurrentUserDep) -> AuthPrincipalResponse:
     """Return the principal derived from the bearer token and identity header."""
     return _principal_response(current_user)
